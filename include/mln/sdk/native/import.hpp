@@ -161,27 +161,33 @@ namespace Mln::Sdk::Native {
 }
 
 #if defined(__wasm__)
-#define MYE_NATIVE_IMPORT_INVOKE(module, name)                                                     \
-    template <typename Ret, typename... Args>                                                      \
-    __attribute__((import_module(#module), import_name(#name))) static Ret invoke(Args...)
-#else
-#define MYE_NATIVE_IMPORT_INVOKE(module, name)                                                     \
-    template <typename Ret, typename... Args> static Ret invoke(Args...) {                         \
-        ::Mln::raise(::Mln::Sdk::Errors::Native::Import::Outside::Wasm, #module, #name);           \
-    }
-#endif
-
-#define MYE_NATIVE_IMPORT_TAG(name) name##_mln_import_contract
-
 #define IMPORT(module, name, ...)                                                                  \
-    struct MYE_NATIVE_IMPORT_TAG(name) {                                                           \
+    struct name##_mln_import_contract {                                                            \
             using signature = __VA_ARGS__;                                                         \
             static_assert(::Mln::Sdk::Native::is_valid_signature_v<signature>,                     \
                           "IMPORT: unsupported signature; use Wasm scalars, "                      \
                           "std::span<const T>, Mln::Buffer values, or types "                      \
                           "with Native::Argument<T> and Native::Return<T>");                       \
-            MYE_NATIVE_IMPORT_INVOKE(module, name);                                                \
+            template <typename Ret, typename... Args>                                              \
+            __attribute__((import_module(#module), import_name(#name))) static Ret invoke(Args...);\
     };                                                                                             \
     inline constexpr ::Mln::Sdk::Native::Import::Function<                                         \
-        typename MYE_NATIVE_IMPORT_TAG(name)::signature, MYE_NATIVE_IMPORT_TAG(name)>              \
+        typename name##_mln_import_contract::signature, name##_mln_import_contract>                \
         name {}
+#else
+#define IMPORT(module, name, ...)                                                                  \
+    struct name##_mln_import_contract {                                                            \
+            using signature = __VA_ARGS__;                                                         \
+            static_assert(::Mln::Sdk::Native::is_valid_signature_v<signature>,                     \
+                          "IMPORT: unsupported signature; use Wasm scalars, "                      \
+                          "std::span<const T>, Mln::Buffer values, or types "                      \
+                          "with Native::Argument<T> and Native::Return<T>");                       \
+            template <typename Ret, typename... Args> static Ret invoke(Args...) {                  \
+                ::Mln::raise(::Mln::Sdk::Errors::Native::Import::Outside::Wasm,                    \
+                             #module, #name);                                                      \
+            }                                                                                      \
+    };                                                                                             \
+    inline constexpr ::Mln::Sdk::Native::Import::Function<                                         \
+        typename name##_mln_import_contract::signature, name##_mln_import_contract>                \
+        name {}
+#endif

@@ -83,6 +83,7 @@ namespace Mln::Artifact {
     };
 
     struct Plan {
+            std::string platform;
             std::vector<Module> modules;
             std::vector<File> assets;
             std::vector<Entrypoint> entrypoints;

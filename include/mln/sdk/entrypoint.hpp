@@ -7,14 +7,15 @@
 
 #include <cstdint>
 #include <type_traits>
+#include <utility>
 
 #if defined(__wasm__)
 #define ENTRYPOINT(Type)                                                                           \
     static_assert(std::is_base_of_v<::Mln::Sdk::Orchestration, Type>,                              \
                   "ENTRYPOINT requires a Mln::Sdk::Orchestration type");                           \
-    extern "C" __attribute__((export_name("forward"))) uint32_t mln_wasm_forward(uint32_t session, \
-                                                                                 uint32_t input) { \
-        auto mln_session = ::Mln::Sdk::Native::Argument<::Mln::Runtime::Session>::read(session);   \
+    extern "C" __attribute__((export_name("forward"))) uint32_t mln_wasm_forward(                  \
+        uint32_t session, uint32_t input) {                                                         \
+        auto mln_session = ::Mln::Sdk::Native::Argument<::Mln::Runtime::Session>::read(session);    \
         return ::Mln::Sdk::Native::Return<::Mln::Buffer>::write(Type{}.forward(                    \
             mln_session, ::Mln::Sdk::Native::Argument<::Mln::Buffer>::read(input)));               \
     }

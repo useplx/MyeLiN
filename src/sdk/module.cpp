@@ -1,21 +1,9 @@
-#include "mln/error.hpp"
-#include "mln/sdk/errors/sdk.hpp"
 #include <mln/sdk/module.hpp>
-
-#include <stdexcept>
 
 namespace Mln::Sdk {
     Module::Module() : modules(this), parameters(*this), operations(*this) {}
 
     Module::~Module() = default;
-
-    std::vector<Tensor> Module::graph(std::span<const Tensor>) {
-#if defined(__wasm__)
-        __builtin_trap();
-#else
-        raise(Sdk::Errors::Module::Graph::Unimplemented);
-#endif
-    }
 
     std::vector<std::vector<Tensor>> Module::specializations() const { return {}; }
 

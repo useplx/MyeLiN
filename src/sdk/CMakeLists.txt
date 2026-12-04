@@ -20,6 +20,9 @@ target_include_directories(mln_sdk PUBLIC
 )
 
 target_compile_features(mln_sdk PUBLIC cxx_std_23)
+if(MLN_ENABLE_PINF_PLUGIN)
+  target_link_libraries(mln_sdk PUBLIC pinf::pinf)
+endif()
 
 set_target_properties(mln_sdk PROPERTIES EXPORT_NAME sdk)
 add_library(MyeLiN::sdk ALIAS mln_sdk)

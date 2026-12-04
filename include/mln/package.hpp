@@ -43,6 +43,7 @@ namespace Mln {
                 std::vector<Section> sections() const;
 
                 void discard(std::span<const uint8_t> bytes) const;
+                void prefetch(std::span<const uint8_t> bytes) const;
                 std::size_t size() const;
                 uint32_t version() const;
                 ~File();

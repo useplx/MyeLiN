@@ -11,5 +11,9 @@ namespace Mln::Sdk::Nn {
         public:
             Linear(Weight weight, Weight bias);
             Tensor forward(const Tensor &x);
+            std::vector<Tensor> forward(std::span<const Tensor> inputs) override {
+                require_input_count(inputs, 1);
+                return {forward(inputs[0])};
+            }
     };
 }

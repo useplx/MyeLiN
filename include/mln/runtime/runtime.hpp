@@ -152,6 +152,8 @@ namespace Mln {
                            std::span<const std::reference_wrapper<const Buffer>> inputs) const;
                     [[nodiscard]] State state(std::string_view name, std::size_t bytes) const;
                     [[nodiscard]] State state(std::string_view name, Buffer value) const;
+                    void save_state(const std::filesystem::path &path) const;
+                    void restore_state(const std::filesystem::path &path) const;
                     [[nodiscard]] Buffer asset(std::string_view name) const;
                     void emit(const Buffer &value, std::size_t offset = 0) const;
                     [[nodiscard]] static Session borrow(Sdk::Native::Context &context,
@@ -206,6 +208,8 @@ namespace Mln {
                                           std::span<const uint32_t> inputs);
             uint32_t state(uint32_t session, const std::string &name, uint32_t bytes);
             uint32_t set_state(uint32_t session, const std::string &name, uint32_t buffer);
+            void save_state(uint32_t session, const std::filesystem::path &path) const;
+            void restore_state(uint32_t session, const std::filesystem::path &path);
             uint32_t asset(uint32_t session, const std::string &name);
             void emit(uint32_t session, uint32_t buffer, uint32_t offset);
             std::unique_ptr<Impl> impl_;

@@ -334,5 +334,7 @@ mln_status_t mln_session_invoke_buffers(mln_session_t *, const char *, const mln
                                         mln_buffer_callback_t, void *) { return MLN_STATUS_RUNTIME_ERROR; }
 mln_status_t mln_session_state(mln_session_t *, const char *, size_t, mln_buffer_t **) { return MLN_STATUS_RUNTIME_ERROR; }
 mln_status_t mln_session_set_state(mln_session_t *, const char *, const mln_buffer_t *) { return MLN_STATUS_RUNTIME_ERROR; }
+mln_status_t mln_session_save_state(mln_session_t *, const char *) { return MLN_STATUS_RUNTIME_ERROR; }
+mln_status_t mln_session_restore_state(mln_session_t *, const char *) { return MLN_STATUS_RUNTIME_ERROR; }
 mln_status_t mln_session_asset(mln_session_t *, const char *, mln_buffer_t **) { return MLN_STATUS_RUNTIME_ERROR; }
 }

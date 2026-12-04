@@ -812,7 +812,31 @@ namespace Mln {
                                         Mln::Range::Runtime + 237,
                                         "runtime backend '{}' has invalid threads"};
                             };
+                            struct CpuIds {
+                                    static inline constexpr Mln::Error Invalid{
+                                        Mln::Range::Runtime + 242,
+                                        "runtime backend '{}' has invalid cpu_ids or combines "
+                                        "cpu_ids with threads"};
+                            };
                     };
+            };
+            struct Memory {
+                    struct Admission {
+                            static inline constexpr Mln::Error Failed{
+                                Mln::Range::Runtime + 239,
+                                "artifact requires {} resident parameter bytes but only {} host "
+                                "bytes are available under the current system/cgroup limit"};
+                    };
+                    struct Statistics {
+                            static inline constexpr Mln::Error Unavailable{
+                                Mln::Range::Runtime + 241,
+                                "runtime.memory requires an IREE statistics-enabled runtime build"};
+                    };
+            };
+            struct ParameterCache {
+                    static inline constexpr Mln::Error Required{
+                        Mln::Range::Runtime + 240,
+                        "runtime.parameter_cache is required for cached parameter policies"};
             };
     };
 } // namespace Mln

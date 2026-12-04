@@ -200,6 +200,8 @@ MLN_C_API mln_status_t mln_session_state(mln_session_t *session, const char *nam
                                          mln_buffer_t **out_buffer);
 MLN_C_API mln_status_t mln_session_set_state(mln_session_t *session, const char *name,
                                              const mln_buffer_t *buffer);
+MLN_C_API mln_status_t mln_session_save_state(mln_session_t *session, const char *path);
+MLN_C_API mln_status_t mln_session_restore_state(mln_session_t *session, const char *path);
 MLN_C_API mln_status_t mln_session_asset(mln_session_t *session, const char *name,
                                          mln_buffer_t **out_buffer);
 

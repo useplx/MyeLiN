@@ -4,6 +4,7 @@
 #include <string>
 
 #include "mln/sdk/hook.hpp"
+#include "mln/sdk/errors/sdk.hpp"
 #include "mln/sdk/modules.hpp"
 #include "mln/sdk/operations.hpp"
 #include "mln/sdk/parameters.hpp"
@@ -33,8 +34,19 @@ namespace Mln::Sdk {
             virtual std::string entrypoint() const;
             void bind_hook(Graph::Hook *hook);
 
-            virtual std::vector<Tensor> graph(std::span<const Tensor> inputs);
+            virtual std::vector<Tensor> forward(std::span<const Tensor> inputs) = 0;
             virtual std::vector<std::vector<Tensor>> specializations() const;
+
+            static void require_input_count(std::span<const Tensor> inputs, std::size_t count) {
+                if (inputs.size() != count)
+                    Mln::raise(Errors::Module::Input::CountMismatch, count, inputs.size());
+            }
+
+            static void require_min_input_count(std::span<const Tensor> inputs,
+                                                std::size_t count) {
+                if (inputs.size() < count)
+                    Mln::raise(Errors::Module::Input::CountTooSmall, count, inputs.size());
+            }
 
             Tensor apply(Tensor output, std::span<const Tensor> inputs = {},
                          std::string_view name = {});

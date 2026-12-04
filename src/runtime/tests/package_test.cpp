@@ -17,6 +17,9 @@ int main(int argc, char **argv) {
     Package::Builder builder;
     const std::vector<uint8_t> expected{1, 2, 3, 4};
     builder.add(Package::Section::Type::Asset, "tokenizer.json", expected);
+    std::vector<uint8_t> pages(3 * 4096 + 3);
+    for (std::size_t i = 0; i < pages.size(); ++i)
+        pages[i] = static_cast<uint8_t>(i % 251);
     builder.add(Package::Section::Type::Driver, "qnn", expected);
     builder.add(Package::Section::Type::Vmfb, "vision", expected);
     builder.add(Package::Section::Type::Vmfb, "decode", expected);
@@ -33,6 +36,7 @@ int main(int argc, char **argv) {
     builder.add(Package::Section::Type::Hooks, "routes",
                 std::vector<uint8_t>(hook.begin(), hook.end()));
     builder.add_optional(4096, "future", expected);
+    builder.add(Package::Section::Type::Asset, "pages", pages);
     builder.add(
         Package::Section::Type::Requirements, "runtime",
         encode_requirements(
@@ -45,10 +49,17 @@ int main(int argc, char **argv) {
     if (asset.bytes.size() != expected.size() ||
         !std::equal(asset.bytes.begin(), asset.bytes.end(), expected.begin()))
         throw std::runtime_error("mapped asset differs from the written bytes");
+    package->prefetch(asset.bytes);
     package->discard(asset.bytes);
     if (!std::equal(asset.bytes.begin(), asset.bytes.end(), expected.begin()))
         throw std::runtime_error("descarte invalidou a view mapeada");
-    if (package->sections(Package::Section::Type::Asset).size() != 1)
+    const Package::Section mapped_pages =
+        package->required(Package::Section::Type::Asset, "pages");
+    package->discard(mapped_pages.bytes.subspan(1, 2 * 4096 + 2));
+    package->discard(mapped_pages.bytes);
+    if (!std::equal(mapped_pages.bytes.begin(), mapped_pages.bytes.end(), pages.begin()))
+        throw std::runtime_error("descarte parcial invalidou a view mapeada");
+    if (package->sections(Package::Section::Type::Asset).size() != 2)
         throw std::runtime_error("incorrect asset count");
     if (package->sections(Package::Section::Type::Vmfb).size() != 2)
         throw std::runtime_error("incorrect modular VMFB count");

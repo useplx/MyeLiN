@@ -420,6 +420,10 @@ class _Api:
         self.library.mln_session_set_state.argtypes = [ctypes.c_void_p, ctypes.c_char_p,
             ctypes.c_void_p]
         self.library.mln_session_set_state.restype = ctypes.c_int
+        self.library.mln_session_save_state.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        self.library.mln_session_save_state.restype = ctypes.c_int
+        self.library.mln_session_restore_state.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        self.library.mln_session_restore_state.restype = ctypes.c_int
         self.library.mln_session_asset.argtypes = [ctypes.c_void_p, ctypes.c_char_p,
             ctypes.POINTER(ctypes.c_void_p)]
         self.library.mln_session_asset.restype = ctypes.c_int
@@ -764,6 +768,18 @@ class Session:
             self._api.check(self._api.library.mln_session_asset(
                 self._handle, name.encode(), ctypes.byref(output)))
         return Buffer._adopt(output)
+
+    def save_state(self, path: str | os.PathLike[str]) -> None:
+        with self._lock:
+            self._require_open()
+            self._api.check(self._api.library.mln_session_save_state(
+                self._handle, os.fsencode(path)))
+
+    def restore_state(self, path: str | os.PathLike[str]) -> None:
+        with self._lock:
+            self._require_open()
+            self._api.check(self._api.library.mln_session_restore_state(
+                self._handle, os.fsencode(path)))
 
     def stream(self, value: bytes | bytearray | memoryview | str,
                entrypoint: str | None = None) -> Iterator[bytes]:

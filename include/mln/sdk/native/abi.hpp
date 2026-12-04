@@ -17,7 +17,13 @@ namespace Mln::Sdk::Native {
             const Value::Kind *arguments;
             uint32_t result_count;
             const Value::Kind *results;
+            const uint8_t *argument_flags;
+            const uint8_t *result_flags;
     };
+
+    inline constexpr uint8_t BUFFER_ARGUMENT = 1;
+    inline constexpr uint8_t MUTABLE_BUFFER_ARGUMENT = 2;
+    inline constexpr uint8_t BUFFER_RESULT = 1;
 
     namespace Buffer {
         struct Context {
@@ -63,7 +69,7 @@ namespace Mln::Sdk::Native {
             const Symbol *symbols;
     };
 
-    inline constexpr uint32_t ABI_VERSION = 6;
+    inline constexpr uint32_t ABI_VERSION = 7;
     inline constexpr uint32_t MIN_COMPATIBLE_ABI_VERSION = 6;
 }
 

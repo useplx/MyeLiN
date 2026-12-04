@@ -119,6 +119,21 @@ int main(int argc, char **argv) {
         decoded.front().residency != Weight::Residency::Volatile)
         throw std::runtime_error("WeightIndex round trip failed");
 
+    auto prefetched_descriptor = descriptors.front();
+    prefetched_descriptor.residency = Weight::Residency::Prefetched;
+    const auto prefetched = decode_weight_index(
+        encode_weight_index(Weight::Index::Kind::Descriptors, {prefetched_descriptor}),
+        Weight::Index::Kind::Descriptors);
+    if (prefetched.front().residency != Weight::Residency::Prefetched)
+        throw std::runtime_error("WeightIndex prefetch residency round trip failed");
+
+    prefetched_descriptor.residency = Weight::Residency::CachedPrefetched;
+    const auto cached = Weight::decode_weight_index(
+        Weight::encode_weight_index(Weight::Index::Kind::Descriptors, {prefetched_descriptor}),
+        Weight::Index::Kind::Descriptors);
+    if (cached.front().residency != Weight::Residency::CachedPrefetched)
+        throw std::runtime_error("WeightIndex cached residency round trip failed");
+
     const Weight::Descriptor metadata =
         decode_weight_metadata(encode_weight_metadata(descriptors.front()));
     if (metadata.name != "model.weight" || metadata.quant != "F32" ||

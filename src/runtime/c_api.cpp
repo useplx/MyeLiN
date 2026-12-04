@@ -511,6 +511,24 @@ extern "C" mln_status_t mln_session_set_state(mln_session_t *session, const char
     });
 }
 
+extern "C" mln_status_t mln_session_save_state(mln_session_t *session, const char *path) {
+    if (!session || !path || !*path)
+        return invalid("state snapshot path is invalid");
+    return boundary([&] {
+        const std::scoped_lock lock(session->mutex);
+        session->value.save_state(path);
+    });
+}
+
+extern "C" mln_status_t mln_session_restore_state(mln_session_t *session, const char *path) {
+    if (!session || !path || !*path)
+        return invalid("state snapshot path is invalid");
+    return boundary([&] {
+        const std::scoped_lock lock(session->mutex);
+        session->value.restore_state(path);
+    });
+}
+
 extern "C" mln_status_t mln_session_asset(mln_session_t *session, const char *name,
                                           mln_buffer_t **out_buffer) {
     if (!session || !name || !*name || !out_buffer)

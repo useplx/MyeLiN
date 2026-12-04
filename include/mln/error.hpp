@@ -118,7 +118,7 @@ namespace Mln {
         }
 
         inline std::string vcompose(const Error &error, std::format_args arguments) {
-#if defined(__wasm__)
+#if defined(__wasm__) && !defined(__EMSCRIPTEN__)
             (void)arguments;
             return std::string(error.pattern());
 #else
@@ -142,7 +142,7 @@ namespace Mln {
 
     template <typename... Arguments>
     [[noreturn]] void raise(const Error &error, const Arguments &...arguments) {
-#if defined(__wasm__)
+#if defined(__wasm__) && !defined(__EMSCRIPTEN__)
         (void)error;
         ((void)arguments, ...);
         __builtin_trap();
@@ -153,7 +153,7 @@ namespace Mln {
 
     template <typename... Arguments>
     void warn(const Error &warning, const Arguments &...arguments) {
-#if defined(__wasm__)
+#if defined(__wasm__) && !defined(__EMSCRIPTEN__)
         (void)warning;
         ((void)arguments, ...);
 #else

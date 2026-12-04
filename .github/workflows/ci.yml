@@ -41,7 +41,7 @@ jobs:
                   python3 -m venv "${RUNNER_TEMP}/wheel-test"
                   "${RUNNER_TEMP}/wheel-test/bin/python" -m pip install python/dist/*.whl
                   "${RUNNER_TEMP}/wheel-test/bin/python" -c \
-                    "import myelin; assert myelin.__version__ == '1.0.0'; print(myelin.__file__)"
+                    "import myelin; assert myelin.__version__ == '2.0.0'; print(myelin.__file__)"
                   python3 - <<'PY'
                   from pathlib import Path
                   from zipfile import ZipFile

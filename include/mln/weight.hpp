@@ -22,6 +22,9 @@ namespace Mln::Weight {
     enum class Residency : uint32_t {
         Retained = 0,
         Volatile = 1,
+        Prefetched = 2,
+        Cached = 3,
+        CachedPrefetched = 4,
     };
 
     namespace Index {
@@ -164,7 +167,7 @@ namespace Mln::Weight {
             const uint32_t residency = payload.u32();
             if (name_length == 0 || name_length > 4096 || quant_length == 0 ||
                 quant_length > 4096 || storage_length > 4096 || rank > 64 ||
-                residency > static_cast<uint32_t>(Residency::Volatile))
+                residency > static_cast<uint32_t>(Residency::CachedPrefetched))
                 raise(Weight::Errors::Descriptor::Invalid);
             payload.require(static_cast<std::size_t>(name_length) + quant_length + storage_length +
                             static_cast<std::size_t>(rank) * 8);

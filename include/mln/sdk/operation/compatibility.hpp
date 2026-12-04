@@ -47,6 +47,12 @@ namespace Mln::Sdk {
             virtual std::optional<int64_t> contraction_tile(const Context &) const {
                 return std::nullopt;
             }
+            virtual std::optional<DType> accumulation_dtype(const Context &) const {
+                return std::nullopt;
+            }
+            virtual std::optional<double> reduction_identity(const Context &) const {
+                return std::nullopt;
+            }
             virtual int64_t tile(const Context &, int64_t, int64_t extent) const { return extent; }
             virtual int priority() const { return 0; }
             virtual ~Compatibility() = default;

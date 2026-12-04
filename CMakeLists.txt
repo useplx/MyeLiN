@@ -13,6 +13,9 @@ set(MLN_ROOT ${CMAKE_CURRENT_SOURCE_DIR})
 option(MLN_BUILD_RUNTIME "Build the target .mln runtime" ON)
 option(MLN_NATIVE_ONLY_RUNTIME "Build the compact native-provider-only runtime" OFF)
 option(MLN_BUILD_TESTS "Build Myelin tests" ON)
+option(MLN_ENABLE_PINF_PLUGIN "Use PINF for binary plugin packaging and execution" OFF)
+set(MLN_PINF_SOURCE_DIR "" CACHE PATH
+  "Optional PINF source checkout; otherwise find an installed PINF package")
 option(MLN_ENABLE_CUDA "Enable the IREE CUDA runtime driver" OFF)
 option(MLN_ENABLE_VULKAN "Enable the IREE Vulkan runtime driver" OFF)
 option(MLN_ENABLE_HIP "Enable the IREE HIP runtime driver" OFF)
@@ -25,6 +28,16 @@ option(MLN_BUILD_REFLEX_TOOLS
   "Build the official IREE profile and replay tools used by Reflex" OFF)
 option(MLN_BUILD_REFLEX_BENCHMARKS
   "Build the official IREE replay benchmark tool" OFF)
+
+if(MLN_ENABLE_PINF_PLUGIN)
+  if(EXISTS "${MLN_PINF_SOURCE_DIR}/CMakeLists.txt")
+    set(PINF_ENABLE_WASM OFF CACHE BOOL "Build the PINF native plugin runtime only" FORCE)
+    set(BUILD_TESTING OFF CACHE BOOL "Disable PINF's standalone tests when embedded" FORCE)
+    add_subdirectory("${MLN_PINF_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/pinf" EXCLUDE_FROM_ALL)
+  else()
+    find_package(pinf CONFIG REQUIRED)
+  endif()
+endif()
 
 if(MLN_BUILD_TESTS)
   enable_testing()
@@ -74,6 +87,18 @@ endif()
 
 add_subdirectory(src/sdk)
 add_subdirectory(src/runtime)
+
+if(MLN_ENABLE_PINF_PLUGIN)
+  add_library(mln_pinf INTERFACE)
+  target_include_directories(mln_pinf INTERFACE
+    $<BUILD_INTERFACE:${MLN_ROOT}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+  )
+  target_link_libraries(mln_pinf INTERFACE mln_package pinf::pinf)
+  set_target_properties(mln_pinf PROPERTIES EXPORT_NAME pinf)
+  add_library(MyeLiN::pinf ALIAS mln_pinf)
+  install(TARGETS mln_pinf EXPORT MyeLiNTargets)
+endif()
 
 install(
     DIRECTORY include/mln

@@ -119,7 +119,7 @@ namespace Mln {
                 }
 
                 void discard(std::span<const uint8_t> bytes) const {
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__EMSCRIPTEN__)
                     if (bytes.empty()) return;
                     const auto begin = reinterpret_cast<std::uintptr_t>(bytes.data());
                     const auto mapping_begin = reinterpret_cast<std::uintptr_t>(data());
@@ -141,12 +141,39 @@ namespace Mln {
                     const std::size_t page_size = raw_page_size > 0
                                                       ? static_cast<std::size_t>(raw_page_size)
                                                       : static_cast<std::size_t>(4096);
-                    const auto aligned_begin = begin - begin % page_size;
                     const auto end = begin + bytes.size();
-                    const auto aligned_end = align_up(end, page_size);
+                    // A parameter range may share its first or last page with another
+                    // parameter. Discard only pages entirely contained in this range.
+                    const auto aligned_begin = align_up(begin, page_size);
+                    const auto aligned_end = end - end % page_size;
+                    if (aligned_begin >= aligned_end)
+                        return;
                     if (madvise(reinterpret_cast<void *>(aligned_begin),
                                 aligned_end - aligned_begin, MADV_DONTNEED) != 0)
                         raise(Package::Errors::File::Map::Discard::Failed, std::strerror(errno));
+#endif
+                }
+
+                void prefetch(std::span<const uint8_t> bytes) const {
+                    if (bytes.empty())
+                        return;
+                    const auto mapping_begin = reinterpret_cast<std::uintptr_t>(data());
+                    const auto mapping_end = mapping_begin + size();
+                    const auto begin = reinterpret_cast<std::uintptr_t>(bytes.data());
+                    if (begin < mapping_begin || begin > mapping_end ||
+                        bytes.size() > mapping_end - begin)
+                        raise(Package::Errors::File::Map::Prefetch::Outside);
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+                    const long raw_page_size = sysconf(_SC_PAGESIZE);
+                    if (raw_page_size <= 0)
+                        return;
+                    const auto page_size = static_cast<std::uintptr_t>(raw_page_size);
+                    const auto aligned_begin = begin - begin % page_size;
+                    const auto aligned_end =
+                        std::min(mapping_end, (begin + bytes.size() + page_size - 1) / page_size *
+                                                  page_size);
+                    (void)madvise(reinterpret_cast<void *>(aligned_begin),
+                                  aligned_end - aligned_begin, MADV_WILLNEED);
 #endif
                 }
 
@@ -304,6 +331,10 @@ namespace Mln {
 
     void Package::File::discard(std::span<const uint8_t> bytes) const {
         impl_->mapping.discard(bytes);
+    }
+
+    void Package::File::prefetch(std::span<const uint8_t> bytes) const {
+        impl_->mapping.prefetch(bytes);
     }
 
     std::size_t Package::File::size() const { return impl_->mapping.size(); }

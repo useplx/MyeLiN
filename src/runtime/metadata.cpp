@@ -28,6 +28,9 @@ namespace Mln {
     } // namespace
 
     std::string current_platform() {
+#if defined(__EMSCRIPTEN__)
+        return "web-wasm32";
+#else
 #if defined(__linux__)
         constexpr std::string_view os = "linux";
 #elif defined(_WIN32)
@@ -45,6 +48,7 @@ namespace Mln {
         constexpr std::string_view architecture = "unknown";
 #endif
         return std::string(os) + "-" + std::string(architecture);
+#endif
     }
 
     std::vector<uint8_t> encode_requirements(const Artifact::Requirements &requirements) {

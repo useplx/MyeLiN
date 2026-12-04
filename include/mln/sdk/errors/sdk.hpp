@@ -13,6 +13,12 @@ namespace Mln::Sdk::Errors {
             inline constexpr Mln::Error Unimplemented{
                 Mln::Range::Sdk + 2, "module does not implement the graph boundary"};
         }
+        namespace Input {
+            inline constexpr Mln::Error CountMismatch{
+                Mln::Range::Sdk + 3, "module forward expected {} inputs, received {}"};
+            inline constexpr Mln::Error CountTooSmall{
+                Mln::Range::Sdk + 4, "module forward requires at least {} inputs, received {}"};
+        }
     }
 
     namespace Orchestration {

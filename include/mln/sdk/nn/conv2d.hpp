@@ -15,6 +15,10 @@ namespace Mln::Sdk::Nn {
                    int64_t d = 1, int64_t g = 1, bool use_bias = true);
 
             Tensor forward(const Tensor &x);
+            std::vector<Tensor> forward(std::span<const Tensor> inputs) override {
+                require_input_count(inputs, 1);
+                return {forward(inputs[0])};
+            }
 
         private:
             std::vector<int64_t> stride_, padding_, dilation_;

@@ -28,7 +28,11 @@ namespace Mln::Sdk::Native::Export {
         std::abort();
     }
 
+#if defined(_WIN32)
     class Provider {
+#else
+    class __attribute__((visibility("hidden"))) Provider {
+#endif
         public:
             static Provider &instance() {
                 static Provider provider;
@@ -75,24 +79,16 @@ namespace Mln::Sdk::Native::Export {
     };
 
 }
-
+#if defined(MLN_NATIVE_BUILD)
 #if defined(_WIN32)
-#define MLN_NATIVE_PROVIDER_EXPORT extern "C" __declspec(dllexport)
+extern "C" __declspec(dllexport)
 #else
-#define MLN_NATIVE_PROVIDER_EXPORT extern "C" __attribute__((weak, visibility("default")))
+extern "C" __attribute__((weak, visibility("default")))
 #endif
-
-MLN_NATIVE_PROVIDER_EXPORT const ::Mln::Sdk::Native::Module *mln_native_module() {
+const ::Mln::Sdk::Native::Module *mln_native_module() {
     return ::Mln::Sdk::Native::Export::Provider::instance().publish();
 }
-
-#define PUBLISH_RAW(module, name)                                                                  \
-    static void name(::Mln::Sdk::Native::Context *context, ::Mln::Sdk::Native::Call *call);        \
-    namespace {                                                                                    \
-        const ::Mln::Sdk::Native::Export::Registration name##_mln_registration{                    \
-            #module, ::Mln::Sdk::Native::Symbol{#name, 1, &name, nullptr}};                        \
-    }                                                                                              \
-    static void name(::Mln::Sdk::Native::Context *context, ::Mln::Sdk::Native::Call *call)
+#endif
 
 namespace Mln::Sdk::Native::Export {
 
@@ -169,10 +165,12 @@ namespace Mln::Sdk::Native::Export {
         }
     }
 
-    template <typename T> auto make_call_arg(typename arg_storage<T>::type &storage) {
+    template <typename T> decltype(auto) make_call_arg(typename arg_storage<T>::type &storage) {
         using A = clean_t<T>;
         if constexpr (is_span_const_v<A>) {
             return A(storage.data, storage.size);
+        } else if constexpr (is_buffer_v<A> && !std::is_reference_v<T>) {
+            return std::move(storage);
         } else {
             return storage;
         }
@@ -247,9 +245,28 @@ namespace Mln::Sdk::Native::Export {
                         return std::array<::Mln::Sdk::Native::Value::Kind, 1>{
                             native_value_kind_v<Ret>};
                 }();
+            static inline constexpr std::array<uint8_t, sizeof...(Args)> argument_flags{
+                static_cast<uint8_t>(
+                    (is_buffer_v<Args> || is_span_const_v<Args> || is_structured_value_v<Args>
+                         ? ::Mln::Sdk::Native::BUFFER_ARGUMENT
+                         : 0) |
+                    (is_buffer_v<Args> && !std::is_const_v<std::remove_reference_t<Args>>
+                         ? ::Mln::Sdk::Native::MUTABLE_BUFFER_ARGUMENT
+                         : 0))...};
+            static inline constexpr std::array<uint8_t, std::is_void_v<Ret> ? 0 : 1>
+                result_flags = [] {
+                    if constexpr (std::is_void_v<Ret>)
+                        return std::array<uint8_t, 0>{};
+                    else
+                        return std::array<uint8_t, 1>{static_cast<uint8_t>(
+                            (is_buffer_v<Ret> || is_structured_value_v<Ret>)
+                                ? ::Mln::Sdk::Native::BUFFER_RESULT
+                                : 0)};
+                }();
             static inline constexpr ::Mln::Sdk::Native::Signature signature{
                 static_cast<uint32_t>(argument_kinds.size()), argument_kinds.data(),
-                static_cast<uint32_t>(result_kinds.size()), result_kinds.data()};
+                static_cast<uint32_t>(result_kinds.size()), result_kinds.data(),
+                argument_flags.data(), result_flags.data()};
 
             static void invoke(::Mln::Sdk::Native::Context *context,
                                ::Mln::Sdk::Native::Call *call) {
@@ -276,16 +293,3 @@ namespace Mln::Sdk::Native::Export {
     };
 
 }
-
-#ifdef PUBLISH
-#undef PUBLISH
-#endif
-#define PUBLISH(module, name, ReturnType, ...)                                                     \
-    static ReturnType name(__VA_ARGS__);                                                           \
-    namespace {                                                                                    \
-        using name##_mln_trampoline = ::Mln::Sdk::Native::Export::Trampoline<&name>;               \
-        const ::Mln::Sdk::Native::Export::Registration name##_mln_registration{                    \
-            #module, ::Mln::Sdk::Native::Symbol{#name, 1, &name##_mln_trampoline::invoke,          \
-                                                &name##_mln_trampoline::signature}};               \
-    }                                                                                              \
-    static ReturnType name(__VA_ARGS__)

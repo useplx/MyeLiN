@@ -2,6 +2,7 @@
 #include "configuration.hpp"
 #include "cuda_context.hpp"
 #include "driver_registry.hpp"
+#include "memory.hpp"
 #include "mln/error.hpp"
 #include "mln/package.hpp"
 #include "mln/runtime/metadata.hpp"
@@ -11,15 +12,20 @@
 #include "native_registry.hpp"
 #include "symbols.hpp"
 #include "vm.hpp"
+#if defined(MLN_ENABLE_PINF_PLUGIN)
+#include <pinf/format.hpp>
+#endif
 
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <format>
 #include <limits>
 #include <memory>
@@ -56,6 +62,8 @@
 namespace Mln {
     namespace {
         namespace Scope {
+            thread_local std::vector<const void *> invocation_stack;
+
             template <typename Cleanup> class Guard {
                 public:
                     explicit Guard(Cleanup cleanup) : cleanup_(std::move(cleanup)) {}
@@ -78,6 +86,39 @@ namespace Mln {
                     bool active_ = true;
             };
         } // namespace Scope
+
+        constexpr std::array<std::uint8_t, 8> state_magic{'M', 'L', 'N', 'S', 'T', 'A', 'T', 1};
+
+        template <typename Byte>
+            requires(sizeof(Byte) == 1)
+        std::uint64_t hash_bytes(std::uint64_t hash, std::span<const Byte> bytes) {
+            for (const Byte byte : bytes) {
+                hash ^= static_cast<std::uint8_t>(byte);
+                hash *= 1099511628211ULL;
+            }
+            return hash;
+        }
+
+        void append_u32(std::vector<std::uint8_t> &bytes, std::uint32_t value) {
+            for (unsigned shift = 0; shift < 32; shift += 8)
+                bytes.push_back(static_cast<std::uint8_t>(value >> shift));
+        }
+
+        void append_u64(std::vector<std::uint8_t> &bytes, std::uint64_t value) {
+            for (unsigned shift = 0; shift < 64; shift += 8)
+                bytes.push_back(static_cast<std::uint8_t>(value >> shift));
+        }
+
+        std::uint64_t artifact_identity(const Package::File &archive) {
+            std::uint64_t hash = 1469598103934665603ULL;
+            for (const Package::Section &section : archive.sections()) {
+                const std::uint32_t type = section.raw_type;
+                hash = hash_bytes(hash, std::as_bytes(std::span(&type, 1)));
+                hash = hash_bytes(hash, std::as_bytes(std::span(section.name)));
+                hash = hash_bytes(hash, section.bytes);
+            }
+            return hash;
+        }
 
         void check(iree_status_t status, const Mln::Error &error);
 
@@ -446,10 +487,12 @@ namespace Mln {
 
     namespace {
 
-        auto make_native_trampoline(Mln::Sdk::Native::Function fn,
+        auto make_native_trampoline(Native::Registry& native, std::string module_name,
+                                    std::string symbol_name,
                                     std::vector<wasmtime::ValKind> result_kinds,
                                     Sdk::Native::Context context) {
-            return [fn, result_kinds = std::move(result_kinds),
+            return [&native, module_name = std::move(module_name),
+                    symbol_name = std::move(symbol_name), result_kinds = std::move(result_kinds),
                     context](wasmtime::Caller, wasmtime::Span<const wasmtime::Val> args,
                              wasmtime::Span<wasmtime::Val> results)
                        -> wasmtime::Result<std::monostate, wasmtime::Trap> {
@@ -461,7 +504,11 @@ namespace Mln {
                 Mln::Sdk::Native::Call call{in.data(), static_cast<uint32_t>(in.size()), out.data(),
                                             static_cast<uint32_t>(out.size())};
                 auto invocation_context = context;
-                fn(&invocation_context, &call);
+                try {
+                    native.invoke(module_name, symbol_name, &invocation_context, &call);
+                } catch (const std::exception& error) {
+                    return wasmtime::Trap(error.what());
+                }
 
                 for (std::size_t i = 0; i < result_kinds.size(); i++)
                     results[i] = u64_to_val(out[i], result_kinds[i]);
@@ -483,14 +530,85 @@ namespace Mln {
             raise(error, text);
         }
 
-        struct VolatileParameter {
+        struct ParameterRange {
                 std::string name;
                 std::span<const uint8_t> bytes;
+                Configuration::ParameterMode mode = Configuration::ParameterMode::Streamed;
+                bool prefetch = false;
+                std::uint64_t last_use = 0;
+                bool cache_present = false;
         };
+
+        bool parameter_path_matches(std::string_view pattern, std::string_view path) {
+            std::size_t pattern_offset = 0;
+            std::size_t path_offset = 0;
+            while (pattern_offset <= pattern.size() && path_offset <= path.size()) {
+                const std::size_t pattern_end = pattern.find('.', pattern_offset);
+                const std::size_t path_end = path.find('.', path_offset);
+                const std::string_view pattern_part = pattern.substr(
+                    pattern_offset,
+                    (pattern_end == std::string_view::npos ? pattern.size() : pattern_end) -
+                        pattern_offset);
+                const std::string_view path_part = path.substr(
+                    path_offset,
+                    (path_end == std::string_view::npos ? path.size() : path_end) - path_offset);
+                if (pattern_part != "*" && pattern_part != path_part)
+                    return false;
+                if (pattern_end == std::string_view::npos)
+                    return true;
+                if (path_end == std::string_view::npos)
+                    return false;
+                pattern_offset = pattern_end + 1;
+                path_offset = path_end + 1;
+            }
+            return false;
+        }
+
+        Configuration::ParameterMode parameter_mode(
+            std::string_view name, Weight::Residency legacy_mode,
+            const Configuration::Runtime &configuration) {
+            Configuration::ParameterMode result =
+                configuration.parameter_mode.value_or(
+                    legacy_mode == Weight::Residency::Retained
+                        ? Configuration::ParameterMode::Resident
+                        : (legacy_mode == Weight::Residency::Cached ||
+                                   legacy_mode == Weight::Residency::CachedPrefetched
+                               ? Configuration::ParameterMode::Cached
+                               : Configuration::ParameterMode::Streamed));
+            std::size_t best_literal_components = 0;
+            std::size_t best_components = 0;
+            for (const Configuration::ParameterPolicy &policy :
+                 configuration.parameter_policies) {
+                if (!parameter_path_matches(policy.path, name))
+                    continue;
+                std::size_t literal_components = 0;
+                std::size_t components = 0;
+                std::size_t offset = 0;
+                while (offset <= policy.path.size()) {
+                    const std::size_t end = policy.path.find('.', offset);
+                    const std::string_view component = std::string_view(policy.path).substr(
+                        offset, (end == std::string::npos ? policy.path.size() : end) - offset);
+                    literal_components += component != "*";
+                    ++components;
+                    if (end == std::string::npos)
+                        break;
+                    offset = end + 1;
+                }
+                if (literal_components > best_literal_components ||
+                    (literal_components == best_literal_components &&
+                     components >= best_components)) {
+                    best_literal_components = literal_components;
+                    best_components = components;
+                    result = policy.mode;
+                }
+            }
+            return result;
+        }
 
         std::vector<Weight::Descriptor> read_irpa_weight_descriptors(
             std::span<const uint8_t> parameters,
-            std::vector<VolatileParameter> *volatile_parameters = nullptr) {
+            std::vector<ParameterRange> *parameter_ranges = nullptr,
+            const Configuration::Runtime *configuration = nullptr) {
             iree_io_file_handle_t *file_handle_raw = nullptr;
             check(iree_io_file_handle_wrap_host_allocation(
                       IREE_IO_FILE_ACCESS_READ,
@@ -524,16 +642,20 @@ namespace Mln {
                     raise(Runtime::Errors::Irpa::Metadata::Name::Mismatch, descriptor.name, name);
                 if (descriptor.byte_length != entry->length)
                     raise(Runtime::Errors::Irpa::Metadata::Size::Mismatch, name);
-                if (volatile_parameters != nullptr &&
-                    descriptor.residency == Weight::Residency::Volatile) {
+                if (parameter_ranges != nullptr && configuration != nullptr) {
                     if (entry->type != IREE_IO_PARAMETER_INDEX_ENTRY_STORAGE_TYPE_FILE ||
                         entry->storage.file.offset > parameters.size() ||
                         entry->length > parameters.size() - entry->storage.file.offset)
                         raise(Runtime::Errors::Irpa::Metadata::Size::Mismatch, name);
-                    volatile_parameters->push_back(VolatileParameter{
+                    const Configuration::ParameterMode mode =
+                        parameter_mode(name, descriptor.residency, *configuration);
+                    parameter_ranges->push_back(ParameterRange{
                         name,
                         parameters.subspan(static_cast<std::size_t>(entry->storage.file.offset),
-                                           static_cast<std::size_t>(entry->length))});
+                                           static_cast<std::size_t>(entry->length)),
+                        mode,
+                        descriptor.residency == Weight::Residency::Prefetched ||
+                            descriptor.residency == Weight::Residency::CachedPrefetched});
                 }
                 descriptors.push_back(std::move(descriptor));
             }
@@ -566,12 +688,44 @@ namespace Mln {
             ranges = std::move(merged);
         }
 
-        void discard_volatile(const Package::File &archive,
-                              const std::vector<VolatileParameter> &parameters,
+        std::string json_string(std::string_view value) {
+            std::string result{"\""};
+            for (const unsigned char character : value) {
+                if (character == '\\' || character == '\"') {
+                    result.push_back('\\');
+                    result.push_back(static_cast<char>(character));
+                } else if (character >= 0x20) {
+                    result.push_back(static_cast<char>(character));
+                }
+            }
+            result.push_back('\"');
+            return result;
+        }
+
+        void trace_parameter(std::optional<std::string_view> output, std::uint64_t sequence,
+                             std::string_view action, std::string_view scope,
+                             const ParameterRange &parameter) {
+            if (!output)
+                return;
+            static std::mutex mutex;
+            const std::lock_guard lock(mutex);
+            std::ofstream stream(std::string(*output), std::ios::app);
+            if (!stream)
+                return;
+            stream << "{\"sequence\":" << sequence << ",\"action\":" << json_string(action)
+                   << ",\"scope\":" << json_string(scope) << ",\"parameter\":"
+                   << json_string(parameter.name) << ",\"bytes\":" << parameter.bytes.size()
+                   << "}\n";
+        }
+
+        void discard_streamed(const Package::File &archive,
+                              const std::vector<ParameterRange> &parameters,
                               std::string_view scope = {}) {
             std::vector<std::span<const uint8_t>> ranges;
             ranges.reserve(parameters.size());
-            for (const VolatileParameter &parameter : parameters) {
+            for (const ParameterRange &parameter : parameters) {
+                if (parameter.mode != Configuration::ParameterMode::Streamed)
+                    continue;
                 if (!scope.empty() &&
                     !(parameter.name == scope ||
                       (parameter.name.starts_with(scope) && parameter.name.size() > scope.size() &&
@@ -582,6 +736,75 @@ namespace Mln {
             coalesce(ranges);
             for (const auto bytes : ranges)
                 archive.discard(bytes);
+        }
+
+        void prepare_parameters(const Package::File &archive,
+                                std::vector<ParameterRange> &parameters,
+                                std::string_view scope, std::uint64_t use,
+                                std::optional<std::string_view> trace,
+                                std::optional<std::size_t> lookahead) {
+            std::vector<std::span<const uint8_t>> ranges;
+            std::size_t last = parameters.size();
+            for (std::size_t index = 0; index < parameters.size(); ++index) {
+                ParameterRange &parameter = parameters[index];
+                if (!(parameter.name == scope ||
+                      (parameter.name.starts_with(scope) && parameter.name.size() > scope.size() &&
+                       parameter.name[scope.size()] == '.')))
+                    continue;
+                trace_parameter(trace, use, "access", scope, parameter);
+                if (parameter.mode == Configuration::ParameterMode::Cached) {
+                    parameter.last_use = use;
+                    parameter.cache_present = true;
+                }
+                last = index;
+            }
+            std::size_t remaining = lookahead.value_or(1);
+            for (std::size_t index = last == parameters.size() ? last : last + 1;
+                 index < parameters.size() && remaining > 0; ++index) {
+                ParameterRange &parameter = parameters[index];
+                if (parameter.mode == Configuration::ParameterMode::Resident ||
+                    (!lookahead && !parameter.prefetch))
+                    continue;
+                ranges.push_back(parameter.bytes);
+                trace_parameter(trace, use, "prefetch", scope, parameter);
+                --remaining;
+            }
+            coalesce(ranges);
+            for (const auto bytes : ranges)
+                archive.prefetch(bytes);
+        }
+
+        void trim_parameter_cache(const Package::File &archive,
+                                  std::vector<ParameterRange> &parameters,
+                                  std::optional<std::size_t> capacity,
+                                  std::optional<std::string_view> trace,
+                                  std::uint64_t use) {
+            if (!capacity)
+                return;
+            std::vector<ParameterRange *> cached;
+            std::uint64_t bytes = 0;
+            for (ParameterRange &parameter : parameters) {
+                if (parameter.mode != Configuration::ParameterMode::Cached)
+                    continue;
+                if (!parameter.cache_present)
+                    continue;
+                cached.push_back(&parameter);
+                bytes += parameter.bytes.size();
+            }
+            std::ranges::sort(cached, {}, &ParameterRange::last_use);
+            std::vector<std::span<const uint8_t>> evicted;
+            for (ParameterRange *parameter : cached) {
+                if (bytes <= *capacity)
+                    break;
+                evicted.push_back(parameter->bytes);
+                bytes -= parameter->bytes.size();
+                parameter->last_use = 0;
+                parameter->cache_present = false;
+                trace_parameter(trace, use, "evict", {}, *parameter);
+            }
+            coalesce(evicted);
+            for (const auto range : evicted)
+                archive.discard(range);
         }
 
         std::unique_ptr<Iree::Session>
@@ -626,13 +849,23 @@ namespace Mln {
                     iree_status_t status = iree_ok_status();
                     const auto local = configuration.backends.find("local");
                     if (canonical_uri.starts_with("local-task://") &&
-                        local != configuration.backends.end() && local->second.threads) {
-                        if (*local->second.threads > IREE_TASK_TOPOLOGY_MAX_GROUP_COUNT)
+                        local != configuration.backends.end() &&
+                        (local->second.threads || !local->second.cpu_ids.empty())) {
+                        if ((local->second.threads &&
+                             *local->second.threads > IREE_TASK_TOPOLOGY_MAX_GROUP_COUNT) ||
+                            local->second.cpu_ids.size() > IREE_TASK_TOPOLOGY_MAX_GROUP_COUNT)
                             raise(Runtime::Errors::Configuration::Backend::Threads::Invalid,
                                   "local");
                         iree_task_topology_t topology;
-                        iree_task_topology_initialize_from_group_count(*local->second.threads,
-                                                                       &topology);
+                        if (!local->second.cpu_ids.empty()) {
+                            check(iree_task_topology_initialize_from_logical_cpu_set(
+                                      local->second.cpu_ids.size(), local->second.cpu_ids.data(),
+                                      &topology),
+                                  Runtime::Errors::Configuration::Backend::CpuIds::Invalid);
+                        } else {
+                            iree_task_topology_initialize_from_group_count(
+                                *local->second.threads, &topology);
+                        }
                         iree_task_executor_options_t executor_options;
                         iree_task_executor_options_initialize(&executor_options);
                         iree_task_executor_t *executor = nullptr;
@@ -1097,7 +1330,8 @@ namespace Mln {
                 wasmtime::FuncType func_type(func_ref);
                 if (auto ok = vm->linker.func_new(
                         module_name, symbol_name, std::move(func_type),
-                        make_native_trampoline(symbol->function, std::move(result_kinds),
+                        make_native_trampoline(native, module_name, symbol_name,
+                                               std::move(result_kinds),
                                                make_native_context(runtime)));
                     !ok)
                     raise(Runtime::Errors::Wasm::Link::Failed, std::string(ok.err().message()));
@@ -1112,6 +1346,9 @@ namespace Mln {
             // Serialize access at that ownership boundary; recursive locking is
             // required because Wasm/native callbacks re-enter Runtime helpers.
             mutable std::recursive_mutex mutex;
+            std::mutex concurrency_mutex;
+            std::condition_variable concurrency_changed;
+            std::size_t active_invocations = 0;
             Configuration::Runtime configuration;
 
             // Driver factories registered with IREE may call into their shared
@@ -1122,6 +1359,54 @@ namespace Mln {
             Sdk::Native::Context native_context{};
 
             struct Sandbox;
+
+            class Invocation {
+                public:
+                    explicit Invocation(Impl &owner) : owner_(&owner) {
+                        const bool nested = std::ranges::find(Scope::invocation_stack, &owner) !=
+                                            Scope::invocation_stack.end();
+                        if (!nested) {
+                            std::unique_lock lock(owner.concurrency_mutex);
+                            owner.concurrency_changed.wait(lock, [&] {
+                                return !owner.configuration.max_concurrency ||
+                                       owner.active_invocations <
+                                           *owner.configuration.max_concurrency;
+                            });
+                            ++owner.active_invocations;
+                            admitted_ = true;
+                        }
+                        try {
+                            Scope::invocation_stack.push_back(&owner);
+                        } catch (...) {
+                            if (admitted_) {
+                                {
+                                    const std::lock_guard lock(owner.concurrency_mutex);
+                                    --owner.active_invocations;
+                                }
+                                owner.concurrency_changed.notify_one();
+                            }
+                            throw;
+                        }
+                    }
+
+                    Invocation(const Invocation &) = delete;
+                    Invocation &operator=(const Invocation &) = delete;
+
+                    ~Invocation() {
+                        Scope::invocation_stack.pop_back();
+                        if (admitted_) {
+                            {
+                                const std::lock_guard lock(owner_->concurrency_mutex);
+                                --owner_->active_invocations;
+                            }
+                            owner_->concurrency_changed.notify_one();
+                        }
+                    }
+
+                private:
+                    Impl *owner_;
+                    bool admitted_ = false;
+            };
             struct Stream {
                     struct Sink {
                             Runtime::Session::Output::Callback callback;
@@ -1181,20 +1466,31 @@ namespace Mln {
                                     double latency_ms = 0.0;
                                     std::size_t inflight = 0;
                                     std::unordered_map<std::string, Metric> metrics;
+                                    bool materialized = false;
+                                    bool failed = false;
+                                    std::vector<std::string> candidate_uris;
+                                    std::exception_ptr initialization_error;
                                     std::shared_ptr<std::mutex> execution =
                                         std::make_shared<std::mutex>();
                             };
 
                             std::shared_ptr<::Mln::Package::File> archive;
+                            std::uint64_t identity = 0;
                             Mln::Native::Registry native;
+                            std::vector<Package::Section> native_sections;
+                            std::vector<uint8_t> pinf_plugins;
+                            std::vector<Package::Section> wasm_sections;
+                            bool native_loaded = false;
+                            std::exception_ptr native_loading_error;
                             std::vector<Variant> variants;
                             std::unordered_map<std::string, uint32_t> deployment;
                             Typed::Entrypoints typed_entrypoints;
                             std::unordered_map<std::string, std::unique_ptr<Wasm::Vm>> wasm_modules;
                             Application::Entrypoints entrypoints;
                             Application::Hooks hooks;
-                            std::vector<VolatileParameter> volatile_parameters;
-                            std::unordered_set<std::string> pending_volatile_scopes;
+                            std::vector<ParameterRange> parameter_ranges;
+                            std::uint64_t parameter_use = 0;
+                            std::unordered_set<std::string> pending_streamed_scopes;
                     };
 
                     std::unordered_map<uint32_t, Load> loads;
@@ -1206,12 +1502,45 @@ namespace Mln {
                     Load *active_load = nullptr;
                     std::shared_ptr<std::atomic_bool> cancellation =
                         std::make_shared<std::atomic_bool>(false);
-                    mutable std::recursive_mutex execution;
+                    std::shared_ptr<std::recursive_mutex> execution =
+                        std::make_shared<std::recursive_mutex>();
             };
 
-            std::size_t select(Sandbox::Load &load, std::string_view path) const {
+            void materialize(Sandbox::Load &load, Sandbox::Load::Variant &variant) {
+                if (variant.materialized || variant.failed)
+                    return;
+                try {
+                    const std::vector<Package::Section> vmfbs =
+                        load.archive->sections(Package::Section::Type::Vmfb);
+                    const std::vector<Package::Section> parameters =
+                        load.archive->sections(Package::Section::Type::Parameters);
+                    variant.handle = create_memory_session(
+                        instance.get(), vmfbs, parameters, variant.candidate_uris,
+                        &variant.devices, &variant.device_uris, &variant.cuda_contexts,
+                        &variant.profile, configuration,
+                        configuration.profiling || configuration.profile.has_value());
+                    variant.materialized = true;
+                } catch (...) {
+                    variant.failed = true;
+                    variant.initialization_error = std::current_exception();
+                }
+            }
+
+            std::size_t select(Sandbox::Load &load, std::string_view path) {
                 if (load.variants.empty())
                     raise(Runtime::Errors::Session::Device::Missing);
+
+                std::exception_ptr last_variant_error;
+                for (Sandbox::Load::Variant &variant : load.variants) {
+                    if (!variant.materialized && !variant.failed &&
+                        !variant.metrics.contains(std::string(path))) {
+                        materialize(load, variant);
+                        if (variant.failed)
+                            last_variant_error = variant.initialization_error;
+                        else
+                            break;
+                    }
+                }
 
                 const auto live_bytes = [](const Sandbox::Load::Variant &variant) {
                     uint64_t live = 0;
@@ -1236,13 +1565,28 @@ namespace Mln {
                     return live;
                 };
                 const auto available = [&](const Sandbox::Load::Variant &variant) {
-                    return !configuration.memory || *configuration.memory == 0 ||
-                           live_bytes(variant) < *configuration.memory;
+                    return variant.materialized && !variant.failed &&
+                           (!configuration.memory || *configuration.memory == 0 ||
+                            live_bytes(variant) < *configuration.memory);
                 };
 
+                if (configuration.memory && *configuration.memory > 0 &&
+                    std::ranges::none_of(load.variants, available)) {
+                    for (Sandbox::Load::Variant &variant : load.variants) {
+                        if (!variant.handle || variant.inflight != 0)
+                            continue;
+                        check(iree_vm_context_notify(variant.handle->context(),
+                                                     IREE_VM_SIGNAL_LOW_MEMORY),
+                              Runtime::Errors::Iree::Device::Trim::Failed);
+                    }
+                }
+
                 if (configuration.scheduler == Configuration::Scheduler::Static) {
-                    if (!available(load.variants.front()))
+                    if (!available(load.variants.front())) {
+                        if (load.variants.front().initialization_error)
+                            std::rethrow_exception(load.variants.front().initialization_error);
                         throw std::runtime_error("runtime.memory budget exhausted");
+                    }
                     return 0;
                 }
                 for (std::size_t index = 0; index < load.variants.size(); ++index)
@@ -1273,6 +1617,8 @@ namespace Mln {
                         selected_score = score;
                     }
                 }
+                if (!std::isfinite(selected_score) && last_variant_error)
+                    std::rethrow_exception(last_variant_error);
                 if (!std::isfinite(selected_score))
                     throw std::runtime_error("runtime.memory budget exhausted for every variant");
                 return selected;
@@ -1380,6 +1726,10 @@ namespace Mln {
             impl_->configuration = Configuration::load(configuration);
         else if (const auto discovered = Configuration::discover())
             impl_->configuration = Configuration::load(*discovered);
+#if !IREE_STATISTICS_ENABLE
+        if (impl_->configuration.memory && *impl_->configuration.memory > 0)
+            raise(Runtime::Errors::Memory::Statistics::Unavailable);
+#endif
         impl_->native_context = make_native_context(*this);
         iree_runtime_instance_options_t options;
         iree_runtime_instance_options_initialize(&options);
@@ -1541,9 +1891,10 @@ namespace Mln {
         for (const auto &[load_id, load] : found->second.loads) {
             (void)load_id;
             for (const auto &variant : load.variants)
-                for (const std::string &uri : variant.device_uris)
-                    if (seen.insert(uri).second)
-                        result.push_back(uri);
+                if (variant.materialized)
+                    for (const std::string &uri : variant.device_uris)
+                        if (seen.insert(uri).second)
+                            result.push_back(uri);
         }
         return result;
     }
@@ -1557,6 +1908,8 @@ namespace Mln {
         for (const auto &[load_id, load] : found->second.loads) {
             (void)load_id;
             for (const auto &variant : load.variants) {
+                if (!variant.materialized)
+                    continue;
                 std::string devices;
                 for (const std::string &uri : variant.device_uris) {
                     if (!devices.empty())
@@ -1607,11 +1960,20 @@ namespace Mln {
         if (runtime_ == nullptr || lifetime_.expired())
             raise(Runtime::Errors::Session::Unknown);
 
+        Impl::Invocation invocation(*runtime_->impl_);
+        std::shared_ptr<std::recursive_mutex> execution;
+        {
+            const std::lock_guard lock(runtime_->impl_->mutex);
+            const auto session = runtime_->impl_->sessions.find(id_);
+            if (session == runtime_->impl_->sessions.end())
+                raise(Runtime::Errors::Session::Unknown);
+            execution = session->second.execution;
+        }
+        std::unique_lock session_lock(*execution);
         std::unique_lock lock(runtime_->impl_->mutex);
         auto session = runtime_->impl_->sessions.find(id_);
         if (session == runtime_->impl_->sessions.end())
             raise(Runtime::Errors::Session::Unknown);
-        std::unique_lock session_lock(session->second.execution);
         session->second.cancellation->store(false, std::memory_order_release);
         bool selected_load = false;
         if (session->second.active_load == nullptr) {
@@ -1685,6 +2047,18 @@ namespace Mln {
         runtime_->set_state(id_, std::string(name), identifier);
         rollback.dismiss();
         return State(Buffer::from_native(runtime_->impl_->native_context, identifier, lifetime_));
+    }
+
+    void Runtime::Session::save_state(const std::filesystem::path &path) const {
+        if (runtime_ == nullptr || lifetime_.expired())
+            raise(Runtime::Errors::Session::Unknown);
+        runtime_->save_state(id_, path);
+    }
+
+    void Runtime::Session::restore_state(const std::filesystem::path &path) const {
+        if (runtime_ == nullptr || lifetime_.expired())
+            raise(Runtime::Errors::Session::Unknown);
+        runtime_->restore_state(id_, path);
     }
 
     Buffer Runtime::Session::asset(std::string_view name) const {
@@ -1899,6 +2273,140 @@ namespace Mln {
 
         impl_->buffers.at(buffer).sandbox_owner = states.at(name).lifetime;
         return buffer;
+    }
+
+    void Runtime::save_state(uint32_t session, const std::filesystem::path &path) const {
+        const std::lock_guard lock(impl_->mutex);
+        const auto found = impl_->sessions.find(session);
+        if (found == impl_->sessions.end())
+            raise(Runtime::Errors::Session::Unknown);
+        const auto &sandbox = found->second;
+        std::vector<std::uint32_t> loads;
+        loads.reserve(sandbox.loads.size());
+        for (const auto &[identifier, load] : sandbox.loads) {
+            (void)load;
+            loads.push_back(identifier);
+        }
+        std::ranges::sort(loads);
+        std::uint64_t identity = 1469598103934665603ULL;
+        for (const std::uint32_t identifier : loads)
+            identity = hash_bytes(identity, std::as_bytes(std::span(&sandbox.loads.at(identifier).identity, 1)));
+
+        std::vector<std::string> names;
+        names.reserve(sandbox.states.size());
+        for (const auto &[name, state] : sandbox.states) {
+            (void)state;
+            names.push_back(name);
+        }
+        std::ranges::sort(names);
+        std::vector<std::uint8_t> output(state_magic.begin(), state_magic.end());
+        append_u64(output, identity);
+        append_u32(output, static_cast<std::uint32_t>(names.size()));
+        for (const std::string &name : names) {
+            const std::uint32_t identifier = sandbox.states.at(name).id;
+            const std::uint32_t size = const_cast<Runtime *>(this)->length(identifier);
+            std::vector<std::uint8_t> data(size);
+            const_cast<Runtime *>(this)->read(identifier, 0, data.data(), size);
+            append_u32(output, static_cast<std::uint32_t>(name.size()));
+            append_u64(output, size);
+            output.insert(output.end(), name.begin(), name.end());
+            output.insert(output.end(), data.begin(), data.end());
+        }
+        append_u64(output, hash_bytes(1469598103934665603ULL,
+                                      std::span<const std::uint8_t>(output)));
+        const std::filesystem::path temporary = path.string() + ".tmp";
+        Weight::write_binary_file(temporary.string(), output);
+        std::error_code error;
+        std::filesystem::rename(temporary, path, error);
+        if (error) {
+            std::filesystem::remove(temporary);
+            throw std::runtime_error("could not commit session state: " + error.message());
+        }
+    }
+
+    void Runtime::restore_state(uint32_t session, const std::filesystem::path &path) {
+        const std::vector<std::uint8_t> input = Weight::read_binary_file(path.string());
+        if (input.size() < state_magic.size() + 8 + 4 + 8 ||
+            !std::ranges::equal(state_magic,
+                                std::span(input).first(state_magic.size())))
+            throw std::runtime_error("invalid session state format");
+        std::size_t offset = state_magic.size();
+        const auto read_u32 = [&]() {
+            if (input.size() - offset < 4)
+                throw std::runtime_error("truncated session state");
+            std::uint32_t value = 0;
+            for (unsigned shift = 0; shift < 32; shift += 8)
+                value |= static_cast<std::uint32_t>(input[offset++]) << shift;
+            return value;
+        };
+        const auto read_u64 = [&]() {
+            if (input.size() - offset < 8)
+                throw std::runtime_error("truncated session state");
+            std::uint64_t value = 0;
+            for (unsigned shift = 0; shift < 64; shift += 8)
+                value |= static_cast<std::uint64_t>(input[offset++]) << shift;
+            return value;
+        };
+        const std::uint64_t identity = read_u64();
+        const std::uint32_t count = read_u32();
+        if (count > (input.size() - offset) / 12)
+            throw std::runtime_error("invalid session state entry count");
+        struct Saved {
+                std::string name;
+                std::vector<std::uint8_t> data;
+        };
+        std::vector<Saved> saved;
+        saved.reserve(count);
+        std::unordered_set<std::string> names;
+        for (std::uint32_t index = 0; index < count; ++index) {
+            const std::uint32_t name_size = read_u32();
+            const std::uint64_t data_size = read_u64();
+            if (name_size == 0 || data_size > std::numeric_limits<std::uint32_t>::max() ||
+                name_size > input.size() - offset || data_size > input.size() - offset - name_size)
+                throw std::runtime_error("invalid session state entry");
+            Saved entry;
+            entry.name.assign(reinterpret_cast<const char *>(input.data() + offset), name_size);
+            if (!names.insert(entry.name).second)
+                throw std::runtime_error("duplicate session state name");
+            offset += name_size;
+            entry.data.assign(input.begin() + static_cast<std::ptrdiff_t>(offset),
+                              input.begin() + static_cast<std::ptrdiff_t>(offset + data_size));
+            offset += static_cast<std::size_t>(data_size);
+            saved.push_back(std::move(entry));
+        }
+        if (input.size() - offset != 8)
+            throw std::runtime_error("trailing session state bytes");
+        const std::uint64_t expected = read_u64();
+        if (expected != hash_bytes(1469598103934665603ULL,
+                                   std::span(input).first(input.size() - 8)))
+            throw std::runtime_error("session state checksum mismatch");
+
+        const std::lock_guard lock(impl_->mutex);
+        auto found = impl_->sessions.find(session);
+        if (found == impl_->sessions.end())
+            raise(Runtime::Errors::Session::Unknown);
+        auto &sandbox = found->second;
+        std::vector<std::uint32_t> loads;
+        for (const auto &[identifier, load] : sandbox.loads) {
+            (void)load;
+            loads.push_back(identifier);
+        }
+        std::ranges::sort(loads);
+        std::uint64_t current = 1469598103934665603ULL;
+        for (const std::uint32_t identifier : loads)
+            current = hash_bytes(current, std::as_bytes(std::span(&sandbox.loads.at(identifier).identity, 1)));
+        if (identity != current)
+            throw std::runtime_error("session state belongs to different artifacts");
+
+        std::unordered_map<std::string, Impl::Sandbox::Resource> restored;
+        for (Saved &entry : saved) {
+            const std::uint32_t identifier = allocate(static_cast<std::uint32_t>(entry.data.size()));
+            write(identifier, 0, entry.data.data(), static_cast<std::uint32_t>(entry.data.size()));
+            auto [resource, inserted] = restored.try_emplace(entry.name, *impl_, identifier);
+            (void)inserted;
+            impl_->buffers.at(identifier).sandbox_owner = resource->second.lifetime;
+        }
+        sandbox.states.swap(restored);
     }
 
     uint32_t Runtime::execute(uint32_t session_id, const std::string &path, uint32_t input_id) {
@@ -2183,10 +2691,22 @@ namespace Mln {
             call.push(input_view);
         }
 
+        {
+            const std::size_t separator = path.rfind('.');
+            const std::string_view scope = separator == std::string::npos
+                                               ? std::string_view(path)
+                                               : std::string_view(path).substr(0, separator);
+            prepare_parameters(*load.archive, load.parameter_ranges, scope,
+                               ++load.parameter_use, impl_->configuration.parameter_trace,
+                               impl_->configuration.parameter_prefetch);
+        }
         const std::lock_guard variant_lock(*variant.execution);
         lock.unlock();
         status = call.invoke();
         lock.lock();
+        trim_parameter_cache(*load.archive, load.parameter_ranges,
+                             impl_->configuration.parameter_cache,
+                             impl_->configuration.parameter_trace, load.parameter_use);
         if (!iree_status_is_ok(status)) {
             try {
                 check(status, Runtime::Errors::Iree::Call::Invoke::Failed);
@@ -2215,21 +2735,21 @@ namespace Mln {
                                                           std::move(output_view)}});
             output_ids.push_back(out_id);
         }
-        for (const std::string &scope : load.pending_volatile_scopes)
-            discard_volatile(*load.archive, load.volatile_parameters, scope);
-        load.pending_volatile_scopes.clear();
+        for (const std::string &scope : load.pending_streamed_scopes)
+            discard_streamed(*load.archive, load.parameter_ranges, scope);
+        load.pending_streamed_scopes.clear();
 
         const std::size_t separator = path.rfind('.');
         if (separator != std::string::npos) {
             const std::string scope = path.substr(0, separator);
-            const bool uses_volatile =
-                std::ranges::any_of(load.volatile_parameters, [&scope](const auto &parameter) {
+            const bool has_parameter =
+                std::ranges::any_of(load.parameter_ranges, [&scope](const auto &parameter) {
                     return parameter.name == scope || (parameter.name.starts_with(scope) &&
                                                        parameter.name.size() > scope.size() &&
                                                        parameter.name[scope.size()] == '.');
                 });
-            if (uses_volatile)
-                load.pending_volatile_scopes.insert(scope);
+            if (has_parameter)
+                load.pending_streamed_scopes.insert(scope);
         }
         const double milliseconds = std::chrono::duration<double, std::milli>(
                                         std::chrono::steady_clock::now() - trace_begin)
@@ -2265,6 +2785,15 @@ namespace Mln {
 
     uint32_t Runtime::load(uint32_t session_id, const std::string &package_path,
                            std::string_view backend) {
+        std::shared_ptr<std::recursive_mutex> execution;
+        {
+            const std::lock_guard lock(impl_->mutex);
+            const auto session = impl_->sessions.find(session_id);
+            if (session == impl_->sessions.end())
+                raise(Runtime::Errors::Session::Unknown);
+            execution = session->second.execution;
+        }
+        std::unique_lock session_lock(*execution);
         const std::lock_guard lock(impl_->mutex);
         const auto session_entry = impl_->sessions.find(session_id);
         if (session_entry == impl_->sessions.end())
@@ -2339,18 +2868,40 @@ namespace Mln {
                                        : Weight::decode_weight_index(
                                              requirements_bytes, Weight::Index::Kind::Requirements);
         std::vector<Weight::Descriptor> descriptors;
-        std::vector<VolatileParameter> volatile_parameters;
+        std::vector<ParameterRange> parameter_ranges;
         std::unordered_set<std::string> descriptor_names;
         for (const Package::Section &parameters : parameter_archives) {
             auto archive_descriptors =
-                read_irpa_weight_descriptors(parameters.bytes, &volatile_parameters);
+                read_irpa_weight_descriptors(parameters.bytes, &parameter_ranges,
+                                             &impl_->configuration);
             for (auto &descriptor : archive_descriptors) {
                 if (!descriptor_names.insert(descriptor.name).second)
                     raise(Runtime::Errors::Package::Parameter::Duplicated, descriptor.name);
                 descriptors.push_back(std::move(descriptor));
             }
         }
+        if (!impl_->configuration.parameter_cache &&
+            std::ranges::any_of(parameter_ranges, [](const ParameterRange &parameter) {
+                return parameter.mode == Configuration::ParameterMode::Cached;
+            }))
+            raise(Runtime::Errors::ParameterCache::Required);
         Weight::validate_weights(requirements, descriptors);
+
+        std::uint64_t resident_parameter_bytes = 0;
+        for (const Weight::Descriptor &descriptor : descriptors) {
+            if (parameter_mode(descriptor.name, descriptor.residency,
+                               impl_->configuration) != Configuration::ParameterMode::Resident)
+                continue;
+            if (descriptor.byte_length >
+                std::numeric_limits<std::uint64_t>::max() - resident_parameter_bytes)
+                raise(Runtime::Errors::Memory::Admission::Failed,
+                      std::numeric_limits<std::uint64_t>::max(), 0);
+            resident_parameter_bytes += descriptor.byte_length;
+        }
+        if (const auto available = Memory::availability().effective();
+            available && resident_parameter_bytes > *available)
+            raise(Runtime::Errors::Memory::Admission::Failed, resident_parameter_bytes,
+                  *available);
 
         std::vector<std::string> devices;
         if (has_graph) {
@@ -2385,17 +2936,42 @@ namespace Mln {
             impl_->drivers.load(driver.name, driver.bytes, impl_->configuration);
         }
         Mln::Native::Registry native_registry;
-        for (const Package::Section &native : archive->sections(Package::Section::Type::Native)) {
-            native_registry.load_memory(native.name, native.bytes);
+        std::vector<Package::Section> native_sections =
+            archive->sections(Package::Section::Type::Native);
+#if defined(MLN_ENABLE_PINF_PLUGIN)
+        std::vector<uint8_t> pinf_plugins;
+        bool pinf_asset_present = false;
+        for (const auto& asset : archive->sections(Package::Section::Type::Asset)) {
+            if (asset.name != "plugins.pinf") continue;
+            if (pinf_asset_present)
+                throw std::runtime_error("package contains duplicate plugins.pinf assets");
+            pinf_asset_present = true;
+            pinf_plugins.assign(asset.bytes.begin(), asset.bytes.end());
+        }
+        if (pinf_asset_present && pinf_plugins.empty())
+            throw std::runtime_error("package contains an empty plugins.pinf asset");
+#endif
+        const bool eager_modules = impl_->configuration.module_loading ==
+                                   Configuration::ModuleLoading::Eager;
+        if (eager_modules) {
+#if defined(MLN_ENABLE_PINF_PLUGIN)
+            if (pinf_asset_present)
+                native_registry.load_pinf(pinf_plugins,
+                    impl_->configuration.trusted_native_modules);
+            else
+#endif
+            for (const Package::Section &native : native_sections)
+                native_registry.load_memory(native.name, native.bytes);
         }
         std::unordered_map<std::string, std::unique_ptr<Wasm::Vm>> vms;
-        for (const Package::Section &module : wasm_modules) {
-            const auto insertion =
-                vms.emplace(std::string(module.name),
-                            load_wasm_module(*this, module.bytes, module.name, native_registry));
-            if (!insertion.second)
-                raise(Runtime::Errors::Wasm::Module::Duplicated, module.name);
-        }
+        if (eager_modules)
+            for (const Package::Section &module : wasm_modules) {
+                const auto insertion = vms.emplace(
+                    std::string(module.name),
+                    load_wasm_module(*this, module.bytes, module.name, native_registry));
+                if (!insertion.second)
+                    raise(Runtime::Errors::Wasm::Module::Duplicated, module.name);
+            }
 
         // Create hardware sessions after all host plugins. Some accelerator
         // APIs bind a context to the current thread while constructing a device;
@@ -2404,25 +2980,36 @@ namespace Mln {
         // unusable variant.
         std::vector<Impl::Sandbox::Load::Variant> runtime_variants;
         std::exception_ptr last_variant_error;
+        bool initialized_variant = false;
         const std::size_t variant_limit =
             impl_->configuration.scheduler == Configuration::Scheduler::Static
                 ? 1
                 : impl_->configuration.variants;
         if (has_graph) {
             for (const auto &candidate : device_variants(devices, variant_limit)) {
-                try {
-                    Impl::Sandbox::Load::Variant variant;
-                    variant.handle = create_memory_session(
-                        impl_->instance.get(), vmfbs, parameter_archives, candidate,
-                        &variant.devices, &variant.device_uris, &variant.cuda_contexts,
-                        &variant.profile, impl_->configuration,
-                        impl_->configuration.profiling || impl_->configuration.profile.has_value());
-                    runtime_variants.push_back(std::move(variant));
-                } catch (...) {
-                    last_variant_error = std::current_exception();
+                Impl::Sandbox::Load::Variant variant;
+                variant.candidate_uris = candidate;
+                if (impl_->configuration.variant_loading ==
+                        Configuration::VariantLoading::Eager ||
+                    !initialized_variant) {
+                    try {
+                        variant.handle = create_memory_session(
+                            impl_->instance.get(), vmfbs, parameter_archives, candidate,
+                            &variant.devices, &variant.device_uris, &variant.cuda_contexts,
+                            &variant.profile, impl_->configuration,
+                            impl_->configuration.profiling ||
+                                impl_->configuration.profile.has_value());
+                        variant.materialized = true;
+                        initialized_variant = true;
+                    } catch (...) {
+                        variant.failed = true;
+                        variant.initialization_error = std::current_exception();
+                        last_variant_error = variant.initialization_error;
+                    }
                 }
+                runtime_variants.push_back(std::move(variant));
             }
-            if (runtime_variants.empty()) {
+            if (!initialized_variant) {
                 if (last_variant_error)
                     std::rethrow_exception(last_variant_error);
                 raise(Runtime::Errors::Session::Device::Missing);
@@ -2438,14 +3025,21 @@ namespace Mln {
         }
 
         Impl::Sandbox::Load load;
+        load.identity = artifact_identity(*archive);
         load.native = std::move(native_registry);
+        load.native_sections = std::move(native_sections);
+#if defined(MLN_ENABLE_PINF_PLUGIN)
+        load.pinf_plugins = std::move(pinf_plugins);
+#endif
+        load.wasm_sections = wasm_modules;
+        load.native_loaded = eager_modules;
         load.variants = std::move(runtime_variants);
         load.deployment = std::move(deployment);
         load.typed_entrypoints = std::move(typed_entrypoints);
         load.wasm_modules = std::move(vms);
         load.entrypoints = std::move(application_entrypoints);
         load.hooks = std::move(hooks);
-        load.volatile_parameters = std::move(volatile_parameters);
+        load.parameter_ranges = std::move(parameter_ranges);
         load.archive = std::move(archive);
         auto updated_entrypoints = logical_session.entrypoints;
         for (const auto &[name, entrypoint] : load.entrypoints) {
@@ -2459,12 +3053,19 @@ namespace Mln {
 
     void Runtime::unload(uint32_t session_id) noexcept {
         try {
+            std::shared_ptr<std::recursive_mutex> execution;
+            {
+                const std::lock_guard lock(impl_->mutex);
+                const auto found = impl_->sessions.find(session_id);
+                if (found == impl_->sessions.end())
+                    return;
+                execution = found->second.execution;
+            }
+            const std::lock_guard session_lock(*execution);
             const std::lock_guard lock(impl_->mutex);
             const auto found = impl_->sessions.find(session_id);
-            if (found == impl_->sessions.end())
-                return;
-            const std::lock_guard execution(found->second.execution);
-            impl_->sessions.erase(found);
+            if (found != impl_->sessions.end())
+                impl_->sessions.erase(found);
         } catch (...) {
             // Session destruction is noexcept. Failure to acquire a process-local
             // mutex during teardown cannot be surfaced through this API.
@@ -2489,15 +3090,23 @@ namespace Mln {
 
     void Runtime::invoke(uint32_t session_id, const std::string &entrypoint, const Buffer &input,
                          Session::Output::Callback callback) {
-        std::unique_lock lock(impl_->mutex);
         if (!callback)
             raise(Runtime::Errors::Stream::Callback::Empty);
 
+        std::shared_ptr<std::recursive_mutex> execution;
+        {
+            const std::lock_guard lock(impl_->mutex);
+            const auto session = impl_->sessions.find(session_id);
+            if (session == impl_->sessions.end())
+                raise(Runtime::Errors::Session::Unknown);
+            execution = session->second.execution;
+        }
+        std::unique_lock session_lock(*execution);
+        std::unique_lock lock(impl_->mutex);
         const auto session_entry = impl_->sessions.find(session_id);
         if (session_entry == impl_->sessions.end())
             raise(Runtime::Errors::Session::Unknown);
         auto &session = session_entry->second;
-        std::unique_lock session_lock(session.execution);
         session.cancellation->store(false, std::memory_order_release);
         const auto selected = session.entrypoints.find(entrypoint);
         if (selected == session.entrypoints.end())
@@ -2521,34 +3130,89 @@ namespace Mln {
             if (!sink.emitted)
                 emit(session_id, output, 0);
         }
-        discard_volatile(*load.archive, load.volatile_parameters);
+        discard_streamed(*load.archive, load.parameter_ranges);
         if (sink.error)
             std::rethrow_exception(sink.error);
     }
 
     uint32_t Runtime::invoke(uint32_t session_id, uint32_t input) {
-        const std::lock_guard lock(impl_->mutex);
-        const auto found = impl_->sessions.find(session_id);
-        if (found == impl_->sessions.end())
-            raise(Runtime::Errors::Session::Unknown);
-        const auto &entrypoints = found->second.entrypoints;
-        if (entrypoints.size() != 1)
-            raise(Runtime::Errors::Entrypoint::Name::Required);
-        return invoke(session_id, entrypoints.begin()->first, input);
+        std::string entrypoint;
+        {
+            const std::lock_guard lock(impl_->mutex);
+            const auto found = impl_->sessions.find(session_id);
+            if (found == impl_->sessions.end())
+                raise(Runtime::Errors::Session::Unknown);
+            const auto &entrypoints = found->second.entrypoints;
+            if (entrypoints.size() != 1)
+                raise(Runtime::Errors::Entrypoint::Name::Required);
+            entrypoint = entrypoints.begin()->first;
+        }
+        return invoke(session_id, entrypoint, input);
     }
 
     uint32_t Runtime::invoke(uint32_t session_id, const std::string &entrypoint, uint32_t input) {
+        Impl::Invocation invocation(*impl_);
+        std::shared_ptr<std::recursive_mutex> execution;
+        {
+            const std::lock_guard lock(impl_->mutex);
+            const auto session = impl_->sessions.find(session_id);
+            if (session == impl_->sessions.end())
+                raise(Runtime::Errors::Session::Unknown);
+            execution = session->second.execution;
+        }
+        std::unique_lock session_lock(*execution);
         std::unique_lock lock(impl_->mutex);
         const auto session_entry = impl_->sessions.find(session_id);
         if (session_entry == impl_->sessions.end())
             raise(Runtime::Errors::Session::Unknown);
         auto &session = session_entry->second;
-        std::unique_lock session_lock(session.execution);
         const auto selected = session.entrypoints.find(entrypoint);
         if (selected == session.entrypoints.end())
             raise(Runtime::Errors::Entrypoint::Unknown, entrypoint);
         auto &load = session.loads.at(selected->second);
         const auto found = load.entrypoints.find(entrypoint);
+        const auto ensure_native = [&] {
+            if (load.native_loaded)
+                return;
+            if (load.native_loading_error)
+                std::rethrow_exception(load.native_loading_error);
+            try {
+#if defined(MLN_ENABLE_PINF_PLUGIN)
+                if (!load.pinf_plugins.empty())
+                    load.native.load_pinf(load.pinf_plugins,
+                        impl_->configuration.trusted_native_modules);
+                else
+#endif
+                for (const Package::Section &native : load.native_sections)
+                    load.native.load_memory(native.name, native.bytes);
+                load.native_loaded = true;
+            } catch (...) {
+                load.native_loading_error = std::current_exception();
+                throw;
+            }
+        };
+        const auto ensure_wasm = [&](std::string_view module_name) {
+            ensure_native();
+            if (load.wasm_modules.contains(std::string(module_name)))
+                return;
+            const auto section = std::ranges::find_if(
+                load.wasm_sections, [&](const Package::Section &candidate) {
+                    return candidate.name == module_name;
+                });
+            if (section == load.wasm_sections.end())
+                raise(Runtime::Errors::Wasm::Module::Unknown, module_name);
+            load.wasm_modules.emplace(
+                std::string(section->name),
+                load_wasm_module(*this, section->bytes, section->name, load.native));
+        };
+        if (found->second.runtime == Artifact::Runtime::Native)
+            ensure_native();
+        if (const auto configured = load.hooks.find(entrypoint);
+            configured != load.hooks.end())
+            for (const Application::Entrypoint &hook : configured->second)
+                ensure_wasm(hook.module);
+        if (found->second.runtime == Artifact::Runtime::Wasm)
+            ensure_wasm(found->second.module);
         lock.unlock();
         uint32_t current = input;
         bool owns_current = false;
@@ -2589,7 +3253,8 @@ namespace Mln {
             const uint64_t arguments[]{session_id, current};
             uint64_t result = 0;
             Sdk::Native::Call call{arguments, 2, &result, 1};
-            symbol->function(&impl_->native_context, &call);
+            load.native.invoke(found->second.module, found->second.export_name,
+                               &impl_->native_context, &call);
             owns_current = false;
             return static_cast<uint32_t>(result);
         }

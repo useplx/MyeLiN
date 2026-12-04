@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <type_traits>
 
@@ -54,6 +55,17 @@ int main() {
     second_state.read(second_value);
     if (first_value.front() != changed.front() || second_value.front() != std::byte{})
         return 2;
+
+    const auto snapshot = std::filesystem::temp_directory_path() / "mln-state-test.bin";
+    moved_session.save_state(snapshot);
+    const std::array overwritten{std::byte{11}};
+    first_state.write(overwritten);
+    moved_session.restore_state(snapshot);
+    auto restored = moved_session.state("shared-name", 1);
+    restored.read(first_value);
+    std::filesystem::remove(snapshot);
+    if (first_value.front() != changed.front())
+        return 7;
 
     {
         auto state_session = first.session();

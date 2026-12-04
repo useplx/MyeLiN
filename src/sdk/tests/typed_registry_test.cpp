@@ -6,11 +6,25 @@
 #include <stdexcept>
 
 namespace {
-    class First final : public Mln::Sdk::Module {};
-    class Second final : public Mln::Sdk::Module {};
+    class First final : public Mln::Sdk::Module {
+        public:
+            std::vector<Mln::Sdk::Tensor> forward(std::span<const Mln::Sdk::Tensor>) override {
+                return {};
+            }
+    };
+    class Second final : public Mln::Sdk::Module {
+        public:
+            std::vector<Mln::Sdk::Tensor> forward(std::span<const Mln::Sdk::Tensor>) override {
+                return {};
+            }
+    };
 
     class Alternate final : public Mln::Sdk::Module {
         public:
+            std::vector<Mln::Sdk::Tensor> forward(std::span<const Mln::Sdk::Tensor>) override {
+                return {};
+            }
+
             std::string entrypoint() const override { return "model.prefill.forward"; }
     };
 
@@ -18,6 +32,9 @@ namespace {
         public:
             explicit Counted(unsigned &destructions) : destructions_(destructions) {}
             ~Counted() override { ++destructions_; }
+            std::vector<Mln::Sdk::Tensor> forward(std::span<const Mln::Sdk::Tensor>) override {
+                return {};
+            }
 
         private:
             unsigned &destructions_;

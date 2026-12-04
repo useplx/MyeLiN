@@ -15,6 +15,10 @@ namespace Mln::Package::Errors {
                 inline constexpr Error Outside{Range::Package + 7,
                                                "Package: discard range is outside the mapping"};
             }
+            namespace Prefetch {
+                inline constexpr Error Outside{Range::Package + 8,
+                                                "Package: prefetch range is outside the mapping"};
+            }
         }
         namespace Not {
             inline constexpr Error Creatable{Range::Package + 3, "Package: could not create {}"};

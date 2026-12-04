@@ -9,5 +9,6 @@ namespace Mln::Sdk::Functional {
             explicit Unary(Tensor input) : x(std::move(input)) {}
 
             std::vector<int64_t> signature() const override { return x.shape; }
+            std::vector<std::optional<DType>> result_dtypes() const override { return {x.dtype}; }
     };
 }

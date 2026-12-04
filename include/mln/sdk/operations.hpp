@@ -42,6 +42,9 @@ namespace Mln::Sdk {
                 Tensor result{};
                 result.def = op;
                 result.shape = op->signature();
+                const auto dtypes = op->result_dtypes();
+                if (!dtypes.empty())
+                    result.dtype = dtypes.front();
 
                 operations.push_back(std::move(op));
                 return result;

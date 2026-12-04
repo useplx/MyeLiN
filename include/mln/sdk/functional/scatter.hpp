@@ -38,5 +38,6 @@ namespace Mln::Sdk::Functional {
                   unique_indices(unique), update(update_operation) {}
 
             std::vector<int64_t> signature() const override { return input.shape; }
+            std::vector<std::optional<DType>> result_dtypes() const override { return {input.dtype}; }
     };
 }

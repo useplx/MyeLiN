@@ -17,5 +17,6 @@ namespace Mln::Sdk::Functional {
                 int64_t W_out = (x.shape[3] + padding[2] + padding[3] - kernel[1]) / stride[1] + 1;
                 return {x.shape[0], x.shape[1], H_out, W_out};
             }
+            std::vector<std::optional<DType>> result_dtypes() const override { return {x.dtype}; }
     };
 }

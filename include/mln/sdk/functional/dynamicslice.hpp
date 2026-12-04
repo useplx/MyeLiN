@@ -13,5 +13,6 @@ namespace Mln::Sdk::Functional {
                   slice_sizes(std::move(sizes)) {}
 
             std::vector<int64_t> signature() const override { return slice_sizes; }
+            std::vector<std::optional<DType>> result_dtypes() const override { return {x.dtype}; }
     };
 }

@@ -16,5 +16,6 @@ namespace Mln::Sdk::Functional {
                     shape[i] = x.shape[permutation[i]];
                 return shape;
             }
+            std::vector<std::optional<DType>> result_dtypes() const override { return {x.dtype}; }
     };
 }

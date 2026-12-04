@@ -11,5 +11,6 @@ namespace Mln::Sdk::Functional {
                 : x(std::move(input)), shape(std::move(dimensions)) {}
 
             std::vector<int64_t> signature() const override { return shape; }
+            std::vector<std::optional<DType>> result_dtypes() const override { return {x.dtype}; }
     };
 }

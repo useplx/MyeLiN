@@ -1260,9 +1260,15 @@ namespace Mln {
                 Typed::Entrypoint entrypoint{signature.module, signature.symbol, {}};
                 for (const Artifact::Input &declared : signature.inputs) {
                     Typed::Input input{};
-                    if (declared.dtype == "f32") {
+                    if (declared.dtype == "bool") {
+                        input.element_type = IREE_HAL_ELEMENT_TYPE_BOOL_8;
+                        input.element_bytes = 1;
+                    } else if (declared.dtype == "f32") {
                         input.element_type = IREE_HAL_ELEMENT_TYPE_FLOAT_32;
                         input.element_bytes = 4;
+                    } else if (declared.dtype == "f64") {
+                        input.element_type = IREE_HAL_ELEMENT_TYPE_FLOAT_64;
+                        input.element_bytes = 8;
                     } else if (declared.dtype == "f16") {
                         input.element_type = IREE_HAL_ELEMENT_TYPE_FLOAT_16;
                         input.element_bytes = 2;

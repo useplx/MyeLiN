@@ -14,5 +14,8 @@ namespace Mln::Sdk::Functional {
                   when_false(std::move(false_value)) {}
 
             std::vector<int64_t> signature() const override { return when_true.shape; }
+            std::vector<std::optional<DType>> result_dtypes() const override {
+                return {when_true.dtype};
+            }
     };
 }

@@ -13,5 +13,6 @@ namespace Mln::Sdk::Functional {
                   start_indices(std::move(indices)) {}
 
             std::vector<int64_t> signature() const override { return x.shape; }
+            std::vector<std::optional<DType>> result_dtypes() const override { return {x.dtype}; }
     };
 }

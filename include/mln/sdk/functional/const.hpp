@@ -19,5 +19,6 @@ namespace Mln::Sdk::Functional {
                 : weight(std::move(value)), quantize(should_quantize), dtype(element_type) {}
 
             std::vector<int64_t> signature() const override { return weight.shape; }
+            std::vector<std::optional<DType>> result_dtypes() const override { return {dtype}; }
     };
 }

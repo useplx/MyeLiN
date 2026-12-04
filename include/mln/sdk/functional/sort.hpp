@@ -30,5 +30,12 @@ namespace Mln::Sdk::Functional {
                     shapes.push_back(input.shape);
                 return shapes;
             }
+            std::vector<std::optional<DType>> result_dtypes() const override {
+                std::vector<std::optional<DType>> dtypes;
+                dtypes.reserve(inputs.size());
+                for (const Tensor &input : inputs)
+                    dtypes.push_back(input.dtype);
+                return dtypes;
+            }
     };
 }

@@ -30,5 +30,6 @@ namespace Mln::Sdk::Functional {
                                    : (limits[i] - starts[i] + strides[i] - 1) / strides[i];
                 return shape;
             }
+            std::vector<std::optional<DType>> result_dtypes() const override { return {x.dtype}; }
     };
 }

@@ -28,5 +28,6 @@ namespace Mln::Sdk::Functional {
                 }
                 return result;
             }
+            std::vector<std::optional<DType>> result_dtypes() const override { return {x.dtype}; }
     };
 }

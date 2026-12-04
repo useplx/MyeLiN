@@ -32,5 +32,6 @@ namespace Mln::Sdk::Functional {
             void set_policy_path(std::string path) { body->set_policy_path(std::move(path)); }
 
             std::vector<int64_t> signature() const override { return initial.shape; }
+            std::vector<std::optional<DType>> result_dtypes() const override { return {initial.dtype}; }
     };
 }

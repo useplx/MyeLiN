@@ -15,5 +15,7 @@ namespace Mln {
         UInt4,
         Complex64,
         Complex128,
+        Float64,
+        Boolean,
     };
 }

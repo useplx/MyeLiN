@@ -103,6 +103,14 @@ namespace Mln::Sdk::Functional {
         BatchNormInference,
         Einsum,
         UnaryEinsum,
+        Complex,
+        Real,
+        Imag,
+        Fft,
+        ReduceWindow,
+        If,
+        Case,
+        While,
         Count,
     };
 
@@ -300,6 +308,22 @@ namespace Mln::Sdk::Functional {
             return "einsum";
         case Kind::UnaryEinsum:
             return "unary-einsum";
+        case Kind::Complex:
+            return "complex";
+        case Kind::Real:
+            return "real";
+        case Kind::Imag:
+            return "imag";
+        case Kind::Fft:
+            return "fft";
+        case Kind::ReduceWindow:
+            return "reduce-window";
+        case Kind::If:
+            return "if";
+        case Kind::Case:
+            return "case";
+        case Kind::While:
+            return "while";
         case Kind::Count:
             return "unknown";
         }

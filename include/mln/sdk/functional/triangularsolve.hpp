@@ -21,5 +21,6 @@ namespace Mln::Sdk::Functional {
                   lower(use_lower), unit_diagonal(diagonal_is_one), transpose_a(transpose) {}
 
             std::vector<int64_t> signature() const override { return b.shape; }
+            std::vector<std::optional<DType>> result_dtypes() const override { return {b.dtype}; }
     };
 }

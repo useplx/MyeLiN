@@ -22,5 +22,6 @@ namespace Mln::Sdk::Functional {
                     shape.push_back(table.shape[i]);
                 return shape;
             }
+            std::vector<std::optional<DType>> result_dtypes() const override { return {table.dtype}; }
     };
 }

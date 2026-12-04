@@ -20,5 +20,6 @@ namespace Mln::Sdk::Functional {
                   distribution(distribution_kind) {}
 
             std::vector<int64_t> signature() const override { return shape; }
+            std::vector<std::optional<DType>> result_dtypes() const override { return {a.dtype}; }
     };
 }

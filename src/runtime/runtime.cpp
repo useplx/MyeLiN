@@ -1266,6 +1266,12 @@ namespace Mln {
                     } else if (declared.dtype == "f16") {
                         input.element_type = IREE_HAL_ELEMENT_TYPE_FLOAT_16;
                         input.element_bytes = 2;
+                    } else if (declared.dtype == "c64") {
+                        input.element_type = IREE_HAL_ELEMENT_TYPE_COMPLEX_FLOAT_64;
+                        input.element_bytes = 8;
+                    } else if (declared.dtype == "c128") {
+                        input.element_type = IREE_HAL_ELEMENT_TYPE_COMPLEX_FLOAT_128;
+                        input.element_bytes = 16;
                     } else if (declared.dtype == "i32") {
                         input.element_type = IREE_HAL_ELEMENT_TYPE_SINT_32;
                         input.element_bytes = 4;

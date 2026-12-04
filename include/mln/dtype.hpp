@@ -13,5 +13,7 @@ namespace Mln {
         UInt32,
         UInt8,
         UInt4,
+        Complex64,
+        Complex128,
     };
 }

@@ -25,7 +25,9 @@ int main(int argc, char **argv) {
     builder.add(Package::Section::Type::Vmfb, "decode", expected);
     const std::string signature =
         "model.forward\t@decode::model.forward__specialization0\tf16:1,-1\n"
-        "model.forward\t@model.forward__specialization1\tf16:8,-1\n";
+        "model.forward\t@model.forward__specialization1\tf16:8,-1\n"
+        "complex.c64\t@model.complex_c64\tc64:4\n"
+        "complex.c128\t@model.complex_c128\tc128:4\n";
     builder.add(Package::Section::Type::Entrypoints, "typed",
                 std::vector<uint8_t>(signature.begin(), signature.end()));
     const std::string application = "chat\twasm\torchestration\tforward\n"
@@ -72,7 +74,7 @@ int main(int argc, char **argv) {
     if (std::string(entrypoints.bytes.begin(), entrypoints.bytes.end()) != signature)
         throw std::runtime_error("typed signatures differ in the package");
     const auto decoded = decode_signatures(entrypoints.bytes);
-    if (decoded.size() != 2 || decoded[0].module != "decode" || decoded[1].module != "module")
+    if (decoded.size() != 4 || decoded[0].module != "decode" || decoded[1].module != "module")
         throw std::runtime_error("modular signature routing differs");
     const Package::Section public_entrypoints =
         package->required(Package::Section::Type::ApplicationEntrypoints, "public");
@@ -95,9 +97,11 @@ int main(int argc, char **argv) {
         throw std::runtime_error("requisitos do artefato divergiram");
     const Artifact::Metadata metadata = read_artifact_metadata(argv[1]);
     if (metadata.requirements.native_abi != 6 || metadata.entrypoints.size() != 2 ||
-        metadata.signatures.size() != 2 || metadata.signatures.front().inputs.size() != 1 ||
+        metadata.signatures.size() != 4 || metadata.signatures.front().inputs.size() != 1 ||
         metadata.signatures.front().inputs.front().dtype != "f16" ||
         metadata.signatures.front().inputs.front().shape != std::vector<std::int64_t>({1, -1}) ||
+        metadata.signatures[2].inputs.front().dtype != "c64" ||
+        metadata.signatures[3].inputs.front().dtype != "c128" ||
         metadata.sections.size() != package->sections().size())
         throw std::runtime_error("metadata publica perdeu informacao do artefato");
 
